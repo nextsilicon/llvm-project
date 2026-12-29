@@ -939,6 +939,19 @@ static uint64_t getTrailingNonUnitLoopDimIdx(LinalgOp linalgOp) {
   return idx;
 }
 
+/// Checks whether `arg`, a block argument of the body of `linalgOp`, is loop
+/// invariant, i.e. whether the indexing map of the matching operand depends on
+/// none of the loop dims that are != 1. As for `linalg.index`, the dims of
+/// dynamic size are conservatively treated as != 1.
+static bool isLoopInvariantBlockArg(LinalgOp &linalgOp, BlockArgument arg) {
+  OpOperand *operand = linalgOp.getMatchingOpOperand(arg);
+  AffineMap map = linalgOp.getMatchingIndexingMap(operand);
+  for (auto [dim, size] : llvm::enumerate(linalgOp.getStaticLoopRanges()))
+    if (size != 1 && map.isFunctionOfDim(dim))
+      return false;
+  return true;
+}
+
 /// Checks whether `val` can be used for calculating a loop invariant index.
 static bool isLoopInvariantIdx(LinalgOp &linalgOp, Value &val,
                                VectorType resType) {
@@ -956,12 +969,11 @@ static bool isLoopInvariantIdx(LinalgOp &linalgOp, Value &val,
   while (!worklist.empty()) {
     Value v = worklist.pop_back_val();
 
-    // Blocks outside _this_ linalg.generic are effectively loop invariant.
-    // However, analysing block arguments for _this_ linalg.generic Op is a bit
-    // tricky. Just bail out in the latter case.
-    // TODO: We could try analysing the corresponding affine map here.
-    if (isa<BlockArgument>(v)) {
-      if (llvm::is_contained(block->getArguments(), v))
+    // Blocks outside _this_ linalg.generic are effectively loop invariant. A
+    // block argument of _this_ linalg.generic is loop invariant when the
+    // indexing map of its operand is.
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      if (arg.getOwner() == block && !isLoopInvariantBlockArg(linalgOp, arg))
         return false;
       continue;
     }
@@ -1019,13 +1031,12 @@ static bool isContiguousLoadIdx(LinalgOp &linalgOp, Value &val,
                           [](int64_t dimSize) { return dimSize > 1; }) == 1)) &&
          "n-D vectors are not yet supported");
 
-  // Blocks outside _this_ linalg.generic are effectively loop invariant.
-  // However, analysing block arguments for _this_ linalg.generic Op is a bit
-  // tricky. Just bail out in the latter case.
-  // TODO: We could try analysing the corresponding affine map here.
+  // Blocks outside _this_ linalg.generic are effectively loop invariant. A
+  // block argument of _this_ linalg.generic is loop invariant when the indexing
+  // map of its operand is.
   auto *block = linalgOp.getBlock();
-  if (isa<BlockArgument>(val))
-    return !llvm::is_contained(block->getArguments(), val);
+  if (auto arg = dyn_cast<BlockArgument>(val))
+    return arg.getOwner() != block || isLoopInvariantBlockArg(linalgOp, arg);
 
   Operation *defOp = val.getDefiningOp();
   assert(defOp && "This is neither a block argument nor an operation result");
@@ -1076,9 +1087,9 @@ getTensorExtractMemoryAccessPattern(tensor::ExtractOp extractOp,
   if (inputShape.getShape().empty())
     return VectorMemoryAccessKind::ScalarBroadcast;
 
-  // 0a. Is the result a 0-D vector? If yes, there are no iteration dimensions
-  // so the tensor.extract is a single scalar load regardless of the index.
-  if (resType.getRank() == 0)
+  // 0a. Does the result have a single element (e.g. a 0-D vector)? If yes, the
+  // tensor.extract is a single scalar load regardless of the index.
+  if (!resType.isScalable() && resType.getNumElements() == 1)
     return VectorMemoryAccessKind::ScalarBroadcast;
 
   // True for vectors that are effectively 1D, e.g. `vector<1x4x1xi32>`, false

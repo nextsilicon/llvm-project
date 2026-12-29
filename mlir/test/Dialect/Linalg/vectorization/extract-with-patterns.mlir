@@ -488,6 +488,68 @@ func.func @vectorize_nd_tensor_extract_block_arg(%arg0: tensor<5x6xf32>, %arg1: 
 
 // -----
 
+// A block argument whose indexing map only depends on unit loop dims is loop
+// invariant, so it can be used for the leading index of a contiguous load.
+#map_ids = affine_map<(d0, d1) -> (d0)>
+#map_out = affine_map<(d0, d1) -> (d0, d1)>
+func.func @vectorize_nd_tensor_extract_loop_invariant_block_arg(%src: tensor<256x64xf32>, %ids: tensor<1xi32>, %init: tensor<1x8xf32>) -> tensor<1x8xf32> {
+  %res = linalg.generic {
+    indexing_maps = [#map_ids, #map_out],
+    iterator_types = ["parallel", "parallel"]
+  } ins(%ids : tensor<1xi32>) outs(%init : tensor<1x8xf32>) {
+  ^bb0(%id: i32, %out: f32):
+    %row = arith.index_cast %id : i32 to index
+    %col = linalg.index 1 : index
+    %v = tensor.extract %src[%row, %col] : tensor<256x64xf32>
+    linalg.yield %v : f32
+  } -> tensor<1x8xf32>
+  return %res : tensor<1x8xf32>
+}
+
+// CHECK-LABEL:   func.func @vectorize_nd_tensor_extract_loop_invariant_block_arg(
+// CHECK-SAME:      %[[SRC:.*]]: tensor<256x64xf32>,
+// CHECK-SAME:      %[[IDS:.*]]: tensor<1xi32>,
+// CHECK-DAG:       %[[C0:.*]] = arith.constant 0 : index
+// CHECK:           %[[ID_VEC:.*]] = vector.transfer_read %[[IDS]][%[[C0]]]
+// CHECK:           %[[ID:.*]] = vector.extract %[[ID_VEC]][0] : i32 from vector<1xi32>
+// CHECK:           %[[ROW:.*]] = arith.index_cast %[[ID]] : i32 to index
+// CHECK:           %[[READ:.*]] = vector.transfer_read %[[SRC]][%[[ROW]], %[[C0]]], %{{.*}} {in_bounds = [true, true]} : tensor<256x64xf32>, vector<1x8xf32>
+// CHECK-NOT:       vector.gather
+// CHECK:           vector.transfer_write %[[READ]]
+
+// -----
+
+// A loop invariant block argument can also offset the trailing index of a
+// contiguous load.
+#map_off = affine_map<(d0, d1) -> ()>
+#map_out = affine_map<(d0, d1) -> (d0, d1)>
+func.func @vectorize_nd_tensor_extract_loop_invariant_block_arg_offset(%src: tensor<4x64xf32>, %off: tensor<index>, %init: tensor<1x8xf32>) -> tensor<1x8xf32> {
+  %c2 = arith.constant 2 : index
+  %res = linalg.generic {
+    indexing_maps = [#map_off, #map_out],
+    iterator_types = ["parallel", "parallel"]
+  } ins(%off : tensor<index>) outs(%init : tensor<1x8xf32>) {
+  ^bb0(%o: index, %out: f32):
+    %i = linalg.index 1 : index
+    %col = arith.addi %o, %i : index
+    %v = tensor.extract %src[%c2, %col] : tensor<4x64xf32>
+    linalg.yield %v : f32
+  } -> tensor<1x8xf32>
+  return %res : tensor<1x8xf32>
+}
+
+// CHECK-LABEL:   func.func @vectorize_nd_tensor_extract_loop_invariant_block_arg_offset(
+// CHECK-SAME:      %[[SRC:.*]]: tensor<4x64xf32>,
+// CHECK-SAME:      %[[OFF:.*]]: tensor<index>,
+// CHECK-DAG:       %[[C2:.*]] = arith.constant 2 : index
+// CHECK:           %[[OFF_VEC:.*]] = vector.transfer_read %[[OFF]][]
+// CHECK:           %[[COL:.*]] = vector.extract %[[OFF_VEC]][] : index from vector<index>
+// CHECK:           %[[READ:.*]] = vector.transfer_read %[[SRC]][%[[C2]], %[[COL]]], %{{.*}} {in_bounds = [true, true]} : tensor<4x64xf32>, vector<1x8xf32>
+// CHECK-NOT:       vector.gather
+// CHECK:           vector.transfer_write %[[READ]]
+
+// -----
+
 #map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #map1 = affine_map<(d0, d1, d2) -> (d0 + d1 + d2)>
 func.func @vectorize_reverse_like_tensor_extract(%arg0: tensor<1x2x3xf32>, %arg1: tensor<1x1x3xf32>, %arg2: index) -> tensor<1x1x3xf32> {
@@ -720,3 +782,36 @@ func.func @rank0_tensor_extract_data_dependent_index(
 // CHECK:           %[[READ_VAL:.*]] = vector.transfer_read %[[SRC]][%[[INDEX]]], %{{.*}} : tensor<2xi64>, vector<i64>
 // CHECK:           %[[WRITE:.*]] = vector.transfer_write %[[READ_VAL]], %[[INIT]][] : vector<i64>, tensor<i64>
 // CHECK:           return %[[WRITE]] : tensor<i64>
+
+// -----
+
+// A single-element result is a single scalar load, like the rank-0 case above,
+// whatever the index. Here the index comes from a block argument whose operand
+// varies with the (unit) loop.
+func.func @single_element_tensor_extract_data_dependent_index(
+    %src: tensor<256x64xf32>,
+    %ids: tensor<1xi64>,
+    %init: tensor<1xf32>) -> tensor<1xf32> {
+  %res = linalg.generic {
+    indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+    iterator_types = ["parallel"]}
+    ins(%ids : tensor<1xi64>) outs(%init : tensor<1xf32>) {
+  ^bb0(%in: i64, %out: f32):
+    %row = arith.index_cast %in : i64 to index
+    %col = linalg.index 0 : index
+    %val = tensor.extract %src[%row, %col] : tensor<256x64xf32>
+    linalg.yield %val : f32
+  } -> tensor<1xf32>
+  return %res : tensor<1xf32>
+}
+
+// CHECK-LABEL: func.func @single_element_tensor_extract_data_dependent_index(
+// CHECK-SAME:      %[[SRC:.*]]: tensor<256x64xf32>,
+// CHECK-SAME:      %[[IDS:.*]]: tensor<1xi64>,
+// CHECK-DAG:       %[[C0:.*]] = arith.constant 0 : index
+// CHECK:           %[[READ_IDX:.*]] = vector.transfer_read %[[IDS]][%[[C0]]]
+// CHECK:           %[[SCALAR_IDX:.*]] = vector.extract %[[READ_IDX]][0] : i64 from vector<1xi64>
+// CHECK:           %[[ROW:.*]] = arith.index_cast %[[SCALAR_IDX]] : i64 to index
+// CHECK:           %[[READ_VAL:.*]] = vector.transfer_read %[[SRC]][%[[ROW]], %[[C0]]], %{{.*}} {in_bounds = [true]} : tensor<256x64xf32>, vector<1xf32>
+// CHECK-NOT:       vector.gather
+// CHECK:           vector.transfer_write %[[READ_VAL]]
